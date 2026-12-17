@@ -1,0 +1,144 @@
+name: Trivy scan
+description: >-
+  Scan the repository or a container image with Trivy under the drpcorg
+  threshold and ignore policy. Reports to the job summary, the pull request
+  and SARIF.
+
+inputs:
+  scan-type:
+    description: "fs: dependencies of the checked-out repository. image: a container image."
+    required: false
+    default: fs
+  target:
+    description: "fs: a path. image: an image reference, best as name@digest."
+    required: false
+    default: "."
+  gate:
+    description: "true: fail on fixable findings at the gated severities. false: report only, never fail the job."
+    required: false
+    default: "true"
+  severity:
+    description: Severities to report and gate on.
+    required: false
+    default: CRITICAL,HIGH
+  ignorefile:
+    description: Ignore file. Every entry needs an exp:YYYY-MM-DD date at most 90 days ahead.
+    required: false
+    default: .trivyignore
+  skip-dirs:
+    description: Comma-separated directories to skip.
+    required: false
+    default: ""
+  name:
+    description: Label for the summary, the pull request comment and the artifact. Defaults to the target.
+    required: false
+    default: ""
+  comment:
+    description: "auto: comment on pull requests. false: never."
+    required: false
+    default: auto
+  sarif:
+    description: "auto: code scanning in public repos, a run artifact in private ones. code-scanning, artifact or false."
+    required: false
+    default: auto
+  trivy-version:
+    description: Trivy release to install.
+    required: false
+    default: v0.77.0
+  github-token:
+    description: Token for the pull request comment and the SARIF upload.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  fixable:
+    description: Findings with a fix at the gated severities.
+    value: ${{ steps.scan.outputs.fixable }}
+  total:
+    description: All findings at the gated severities.
+    value: ${{ steps.scan.outputs.total }}
+  json:
+    description: Path of the Trivy JSON report.
+    value: ${{ steps.scan.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    # scan.sh decides whether a missing binary fails the job (gate) or not (report)
+    - name: Install Trivy
+      continue-on-error: true
+      uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+      with:
+        version: ${{ inputs.trivy-version }}
+        cache: true
+
+    - name: Trivy scan
+      id: scan
+      shell: bash
+      env:
+        SCAN_TYPE: ${{ inputs.scan-type }}
+        TARGET: ${{ inputs.target }}
+        GATE: ${{ inputs.gate }}
+        SEVERITY: ${{ inputs.severity }}
+        IGNOREFILE: ${{ inputs.ignorefile }}
+        SKIP_DIRS: ${{ inputs.skip-dirs }}
+        NAME: ${{ inputs.name }}
+      run: bash "${GITHUB_ACTION_PATH}/scan.sh"
+
+    - name: Comment on the pull request
+      if: steps.scan.outputs.status == 'ok' && inputs.comment != 'false' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+        KEY: ${{ steps.scan.outputs.key }}
+        REPORT: ${{ steps.scan.outputs.md }}
+        TOTAL: ${{ steps.scan.outputs.total }}
+      run: bash "${GITHUB_ACTION_PATH}/comment.sh"
+
+    - name: Pick the SARIF destination
+      id: sarif
+      if: steps.scan.outputs.status == 'ok' && inputs.sarif != 'false'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        MODE: ${{ inputs.sarif }}
+      run: |
+        dest="${MODE}"
+        if [[ "${dest}" == "auto" ]]; then
+          visibility="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .visibility 2> /dev/null || true)"
+          if [[ "${visibility}" == "public" ]]; then dest=code-scanning; else dest=artifact; fi
+        fi
+        echo "dest=${dest}" >> "${GITHUB_OUTPUT}"
+
+    - name: Upload SARIF to code scanning
+      if: steps.sarif.outputs.dest == 'code-scanning'
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif }}
+        category: trivy-${{ steps.scan.outputs.key }}
+        token: ${{ inputs.github-token }}
+
+    - name: Upload the reports as an artifact
+      if: steps.sarif.outputs.dest == 'artifact'
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: trivy-${{ steps.scan.outputs.key }}-${{ github.job }}
+        path: |
+          ${{ steps.scan.outputs.sarif }}
+          ${{ steps.scan.outputs.json }}
+        retention-days: 30
+        overwrite: true
+        if-no-files-found: ignore
+
+    - name: Trivy gate
+      if: steps.scan.outputs.fail == 'true'
+      shell: bash
+      env:
+        FIXABLE: ${{ steps.scan.outputs.fixable }}
+        SEVERITY: ${{ inputs.severity }}
+      run: |
+        echo "::error::Trivy: ${FIXABLE} fixable ${SEVERITY} finding(s) or an invalid ignore file. See the job summary."
+        exit 1
