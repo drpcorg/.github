@@ -64,10 +64,13 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: drpcorg/.github/actions/trivy@<sha> # main
 ```
 
-Image scan right after the build, report only:
+Image scan right after the build, report only. `continue-on-error` and the step
+timeout keep a stuck or failing scan from blocking the deploy:
 
 ```yaml
 - name: Build and push
@@ -76,7 +79,10 @@ Image scan right after the build, report only:
   with:
     push: true
     tags: ${{ steps.meta.outputs.tags }}
-- uses: drpcorg/.github/actions/trivy@<sha> # main
+- name: Trivy image scan
+  continue-on-error: true
+  timeout-minutes: 10
+  uses: drpcorg/.github/actions/trivy@<sha> # main
   with:
     scan-type: image
     target: ${{ env.DOCKER_IMAGE_NAME }}@${{ steps.build.outputs.digest }}
