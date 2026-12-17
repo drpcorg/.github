@@ -69,28 +69,49 @@ jobs:
       - uses: drpcorg/.github/actions/trivy@<sha> # main
 ```
 
-Image scan right after the build, report only. `continue-on-error` and the step
-timeout keep a stuck or failing scan from blocking the deploy:
+Image scan in its own job after the build, report only. Give that job
+pull-only registry credentials and no cloud, cluster or push secrets, and no
+token permissions: it runs a third-party binary. It runs next to the deploy,
+so it never delays or blocks it:
 
 ```yaml
-- name: Build and push
-  id: build
-  uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-  with:
-    push: true
-    tags: ${{ steps.meta.outputs.tags }}
-- name: Trivy image scan
-  continue-on-error: true
-  timeout-minutes: 10
-  uses: drpcorg/.github/actions/trivy@<sha> # main
-  with:
-    scan-type: image
-    target: ${{ env.DOCKER_IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-    gate: "false"
+jobs:
+  build:
+    outputs:
+      image: ${{ steps.build.outputs.digest && fromJSON(steps.meta.outputs.json).tags[0] || '' }}
+    steps:
+      # ... docker/metadata-action (id: meta), then:
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+
+  trivy:
+    needs: build
+    if: needs.build.outputs.image != ''
+    runs-on: arc
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: registry.drpc.dev
+          username: ${{ secrets.HARBOR_TRIVY_USERNAME }}
+          password: ${{ secrets.HARBOR_TRIVY_PASSWORD }}
+      - uses: drpcorg/.github/actions/trivy@<sha> # main
+        with:
+          scan-type: image
+          target: ${{ needs.build.outputs.image }}
+          gate: "false"
+          comment: "false"
+          sarif: artifact
 ```
 
-Trivy reads registry credentials from `docker/login-action`, so a private
-Harbor image needs no extra setup.
+In `drpcorg/infra`, call `.github/workflows/reusable-trivy-image.yml` instead
+of writing this job by hand.
 
 ## Inputs
 
